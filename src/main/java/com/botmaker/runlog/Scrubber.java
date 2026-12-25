@@ -24,7 +24,10 @@ import java.util.stream.Stream;
  */
 public final class Scrubber {
 
-    /** What the user's name reads as. */
+    /**
+     * What the user's name reads as. In a class it stands for one name: {@code com.<user>.mybot.Collect}, which
+     * whoever reads reports matches with the class itself.
+     */
     public static final String USER = "<user>";
 
     private final List<String> hidden;
@@ -34,7 +37,7 @@ public final class Scrubber {
     private Scrubber(String home, String user, Collection<String> hidden) {
         this.hidden = hidden == null ? List.of() : hidden.stream()
                 .filter(t -> t != null && !t.isBlank()).map(String::strip)
-                // as JSON escapes it too: an export scrubs run.jsonl's raw lines
+                // as JSON escapes it too: an export scrubs a line of run.jsonl that does not read as raw text
                 .flatMap(t -> Stream.of(t, t.replace("\\", "\\\\").replace("\"", "\\\""))).distinct()
                 .sorted(Comparator.comparingInt(String::length).reversed()).toList();
         String strip = home == null ? "" : home.strip().replaceAll("[/\\\\]+$", "");
