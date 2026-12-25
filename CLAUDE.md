@@ -31,4 +31,4 @@ package-private `FormatN`), the run's facts (`RunFacts`), and
 mvn test        # RunLogTest, RunLogsTest, CountsTest, ProblemsTest, ScrubberTest, IssueTextTest
 ```
 
-Published through JitPack. Releases are cut from the umbrella (`botmaker release --runlog <version>`).
+Published through JitPack. Releases are cut from the umbrella (`sluice release --runlog <version>`).

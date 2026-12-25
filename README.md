@@ -7,7 +7,7 @@ and the fixed shape reports are counted from.
 <dependency>
     <groupId>com.github.BotMakerDev</groupId>
     <artifactId>botmaker-runlog</artifactId>
-    <version>v0.1.0</version>
+    <version><!-- latest tag: https://github.com/BotMakerDev/botmaker-runlog/tags --></version>
 </dependency>
 ```
 
