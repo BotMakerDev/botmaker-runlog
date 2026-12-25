@@ -64,9 +64,15 @@ public record LogLine(long atMillis, Level level, String source, String text, in
         Map<String, String> kept = new LinkedHashMap<>();
         if (values != null) values.forEach((k, v) -> {
             if (kept.size() < MAX_VALUES && k != null && !k.isBlank() && k.length() <= MAX_KEY && v != null) {
-                kept.put(k, v.length() > MAX_VALUE ? v.substring(0, MAX_VALUE) : v);
+                kept.put(k, cut(v, MAX_VALUE));
             }
         });
         return Collections.unmodifiableMap(kept);
+    }
+
+    /** {@code text}'s first {@code max} characters, one fewer where that would leave half of an emoji. */
+    public static String cut(String text, int max) {
+        if (text.length() <= max) return text;
+        return text.substring(0, max > 0 && Character.isHighSurrogate(text.charAt(max - 1)) ? max - 1 : max);
     }
 }

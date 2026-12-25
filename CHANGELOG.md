@@ -5,6 +5,23 @@ the GitHub Release body, and the release refuses to cut a version with no sectio
 
 Sections are `## [x.y.z] — YYYY-MM-DD`, newest first.
 
+## [Unreleased]
+
+### Changed
+
+- **An issue's body fits what GitHub takes.** The reason is cut at 4,000 characters, each log line at 2,000, and the
+  lines farthest from the problem are left out until the whole is within 60,000. A long stack trace made a report that
+  was refused each time, and it held up the ones after it.
+- A run that wrote in the last hour is no longer deleted when others start, however many there are, and up to 20 older
+  runs stay while they hold reports not sent yet.
+
+### Fixed
+
+- An emoji cut in half in one line no longer ends the run's log: the lines after it were lost. A plugin's value is cut
+  between characters.
+- Runs of one project started in the same second each have a folder of their own. An old folder that cannot be deleted
+  no longer leaves the new run without a log.
+
 ## [0.2.0] — 2026-11-21
 
 ### Changed

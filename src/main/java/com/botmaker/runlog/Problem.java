@@ -47,8 +47,17 @@ public record Problem(String fingerprint, Level level, String botClass, int line
 
     /** The plugin values of its first line, which {@link #lines} hold; empty when it carried none. */
     public Map<String, String> values() {
-        return lines.stream().filter(l -> l.atMillis() == firstMillis && Problems.fingerprint(l).equals(fingerprint))
-                .findFirst().map(LogLine::values).orElse(Map.of());
+        int first = firstLine();
+        return first < 0 ? Map.of() : lines.get(first).values();
+    }
+
+    /** Where its first line stands in {@link #lines}, or -1. */
+    int firstLine() {
+        for (int i = 0; i < lines.size(); i++) {
+            LogLine l = lines.get(i);
+            if (l.atMillis() == firstMillis && Problems.fingerprint(l).equals(fingerprint)) return i;
+        }
+        return -1;
     }
 
     static String simple(String className) {

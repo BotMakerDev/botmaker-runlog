@@ -7,12 +7,16 @@ import com.botmaker.runlog.api.Level;
 import com.botmaker.runlog.api.LogLine;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
-import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Comparator;
@@ -28,8 +32,10 @@ import java.util.stream.Stream;
  * {@code docs/superpowers/specs/2026-11-03-run-reports-design.md} §2).
  *
  * <p><b>Bounded.</b> The last {@value #KEEP_RUNS} runs' folders are kept, the folder the miss frames share
- * ({@link #newFolder}). A log stops taking debug lines past {@value #DEBUG_BYTES} bytes and every line past
- * {@value #MAX_BYTES}, saying so once: new lines are dropped, old ones never rewritten.
+ * ({@link #newFolder}); so are an older one that wrote in the last hour, since it may still be running, and the newest
+ * {@value #KEEP_UNSENT} older ones that hold {@linkplain #UNSENT_REPORTS reports not sent}.
+ * A log stops taking debug lines past {@value #DEBUG_BYTES} bytes and every line past {@value #MAX_BYTES}, saying so
+ * once: new lines are dropped, old ones never rewritten.
  */
 public final class RunLog implements AutoCloseable {
 
@@ -38,18 +44,24 @@ public final class RunLog implements AutoCloseable {
     /** The log's file name in its run's folder. */
     public static final String FILE = "run.jsonl";
     public static final int KEEP_RUNS = 5;
+    /** The file a run's folder keeps the reports not sent yet in: shared's {@code IssueSender.PENDING}. */
+    public static final String UNSENT_REPORTS = "reports-pending.json";
+    /** The most old runs kept for the reports they have not sent. */
+    static final int KEEP_UNSENT = 20;
+    /** A run that wrote this lately may still be running. */
+    private static final Duration MAY_RUN = Duration.ofHours(1);
     static final long MAX_BYTES = 5L * 1024 * 1024;
     static final long DEBUG_BYTES = 4L * 1024 * 1024;
 
     private static final DateTimeFormatter RUN_NAME = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
     private final Path folder;
-    private final BufferedWriter out;
+    private final OutputStream out;
     private long bytes;
     private boolean full;
     private boolean closed;
 
-    private RunLog(Path folder, BufferedWriter out) {
+    private RunLog(Path folder, OutputStream out) {
         this.folder = folder;
         this.out = out;
     }
@@ -65,7 +77,7 @@ public final class RunLog implements AutoCloseable {
      */
     public static RunLog in(Path folder, RunFacts facts) throws IOException {
         Files.createDirectories(folder);
-        RunLog log = new RunLog(folder, Files.newBufferedWriter(folder.resolve(FILE), StandardCharsets.UTF_8));
+        RunLog log = new RunLog(folder, Files.newOutputStream(folder.resolve(FILE)));
         ObjectNode first = Format1.MAPPER.createObjectNode();
         first.put("format", RunLogs.FORMAT);
         first.put("writer", RunLogs.WRITER);
@@ -75,20 +87,51 @@ public final class RunLog implements AutoCloseable {
     }
 
     /**
-     * A new run's folder under {@code root}, named by {@code clock}'s local time, after dropping all but the newest
-     * {@code KEEP_RUNS - 1} earlier ones. The run log and the miss frames share it.
+     * A new run's folder under {@code root}, named by {@code clock}'s local time and no other run's, after dropping
+     * the earlier ones past the newest {@code KEEP_RUNS - 1} (but see <i>Bounded</i> above). The run log and the miss
+     * frames share it.
      */
     public static Path newFolder(Path root, Clock clock) throws IOException {
         Files.createDirectories(root);
-        try (Stream<Path> dirs = Files.list(root)) {
-            List<Path> old = dirs.filter(Files::isDirectory)
-                    .sorted(Comparator.comparing(Path::getFileName).reversed()).toList();
-            for (Path dir : old.subList(Math.min(old.size(), KEEP_RUNS - 1), old.size())) delete(dir);
-        }
+        prune(root, clock.instant().minus(MAY_RUN));
         String name = LocalDateTime.now(clock).format(RUN_NAME);
-        Path dir = root.resolve(name);
-        for (int n = 2; Files.exists(dir); n++) dir = root.resolve(name + "-" + n);
-        return Files.createDirectories(dir);
+        for (int n = 1; ; n++) {
+            try {
+                return Files.createDirectory(root.resolve(n == 1 ? name : name + "-" + n));
+            } catch (FileAlreadyExistsException taken) {
+                // another run of this second has it: the next name
+            }
+        }
+    }
+
+    /** Drops {@code root}'s old runs, but those changed since {@code running}; one it cannot drop stays for a later run. */
+    private static void prune(Path root, Instant running) {
+        List<Path> old;
+        try (Stream<Path> dirs = Files.list(root)) {
+            old = dirs.filter(Files::isDirectory).sorted(Comparator.comparing(Path::getFileName).reversed())
+                    .skip(KEEP_RUNS - 1).toList();
+        } catch (IOException | UncheckedIOException unreadable) {
+            return; // nothing is dropped this time
+        }
+        int unsent = 0;
+        for (Path dir : old) {
+            try {
+                if (changed(dir).isAfter(running)) continue;
+                if (Files.exists(dir.resolve(UNSENT_REPORTS)) && unsent++ < KEEP_UNSENT) continue;
+                delete(dir);
+            } catch (IOException | UncheckedIOException inUseOrGone) {
+                // another run starting now may be dropping it too: the next start tries again
+            }
+        }
+    }
+
+    /** When a run last wrote: its log, or its folder, which is new before it has a log and changes with each frame. */
+    private static Instant changed(Path dir) throws IOException {
+        Instant folder = Files.getLastModifiedTime(dir).toInstant();
+        Path log = dir.resolve(FILE);
+        if (!Files.exists(log)) return folder;
+        Instant written = Files.getLastModifiedTime(log).toInstant();
+        return written.isAfter(folder) ? written : folder;
     }
 
     /** This run's folder. */
@@ -122,16 +165,16 @@ public final class RunLog implements AutoCloseable {
         try {
             out.close();
         } catch (IOException ignored) {
-            // the lines written are flushed already
+            // the lines written are in the file already
         }
     }
 
     private void append(String json) {
+        // Half of a character becomes a '?' here, where a Writer would refuse it and every line after it.
+        byte[] line = (json + "\n").getBytes(StandardCharsets.UTF_8);
         try {
-            out.write(json);
-            out.write('\n');
-            out.flush();
-            bytes += json.getBytes(StandardCharsets.UTF_8).length + 1L;
+            out.write(line);
+            bytes += line.length;
         } catch (IOException ignored) {
             // a disk that refuses a line loses that line, never the run
         }

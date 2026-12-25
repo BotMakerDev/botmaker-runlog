@@ -14,6 +14,7 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -41,6 +42,11 @@ public final class IssueText {
 
     /** The longest why a title quotes; a longer one is cut with an ellipsis. */
     static final int TITLE_WHY = 120;
+    /** The longest why a body quotes, and the longest text of one of its log's lines; a longer one is cut. */
+    static final int MAX_WHY = 4_000;
+    static final int MAX_LINE = 2_000;
+    /** The longest body: GitHub refuses one past 65,536 characters, and a sender may add a line before it. */
+    static final int MAX_BODY = 60_000;
 
     /**
      * {@code Warning: Screens.goTo at Collect:57}; a problem no bot line led to, what it says:
@@ -73,7 +79,10 @@ public final class IssueText {
         return "<!-- botmaker:fp=" + id(fingerprint) + " -->";
     }
 
-    /** The issue's body: the facts, the why, the lines around it, the machine block, the hidden fingerprint. */
+    /**
+     * The issue's body: the facts, the why, the lines around it, the machine block, the hidden fingerprint. The why and
+     * the lines are cut to keep it within {@value #MAX_BODY} characters; the machine block is always whole.
+     */
     public static String body(Problem p, RunFacts facts, Scrubber scrubber) {
         RunFacts f = scrubber.scrub(facts);
         StringBuilder b = new StringBuilder();
@@ -88,7 +97,7 @@ public final class IssueText {
                     .append(span(scrubber.scrub(p.argument().equals(RunFacts.UNKNOWN) ? "" : p.argument())))
                     .append(")`, ×").append(p.count()).append(" in one run.\n\n");
         }
-        b.append(quote(scrubber.scrub(p.why()))).append("\n\n");
+        b.append(quote(shortened(scrubber.scrub(p.why()), MAX_WHY))).append("\n\n");
         if (p.unreported() > 0) {
             b.append("The run met ").append(p.unreported()).append(" more problem")
                     .append(p.unreported() == 1 ? "" : "s").append(", not reported.\n\n");
@@ -101,18 +110,37 @@ public final class IssueText {
         scrubber.scrub(p.values()).forEach((k, v) -> row(b, k, v));
         f.versions().forEach((k, v) -> row(b, k, v));
         b.append('\n');
-        StringBuilder log = new StringBuilder();
-        for (LogLine l : p.lines()) {
-            LogLine s = scrubber.scrub(l);
-            log.append(TIME.format(Instant.ofEpochMilli(s.atMillis()))).append(' ').append(s.level().id())
-                    .append(" [").append(s.source()).append("] ").append(lf(s.text()))
-                    .append(s.count() > 1 ? "  (×" + s.count() + ")" : "").append('\n');
+        b.append("<details><summary>The log around it</summary>\n\n");
+        String end = "\n</details>\n\n" + fenced(BLOCK, machine(p, f, scrubber).toPrettyString() + "\n") + "\n"
+                + marker(p.fingerprint()) + "\n";
+        List<String> lines = p.lines().stream().map(l -> logged(scrubber.scrub(l))).toList();
+        return b.append(log(lines, p.firstLine(), MAX_BODY - b.length() - end.length())).append(end).toString();
+    }
+
+    private static String logged(LogLine l) {
+        return TIME.format(Instant.ofEpochMilli(l.atMillis())) + " " + l.level().id() + " [" + l.source() + "] "
+                + shortened(lf(l.text()), MAX_LINE) + (l.count() > 1 ? "  (×" + l.count() + ")" : "") + "\n";
+    }
+
+    /**
+     * {@code lines} fenced in at most {@code room} characters: the farthest from line {@code at} are left out, an
+     * ellipsis in their place, until the rest fit. Line {@code at} always stays.
+     */
+    private static String log(List<String> lines, int at, int room) {
+        int from = 0;
+        int to = lines.size();
+        while (true) {
+            String log = fenced("text", (from > 0 ? "…\n" : "") + String.join("", lines.subList(from, to))
+                    + (to < lines.size() ? "…\n" : ""));
+            if (log.length() <= room || to - from <= 1) return log;
+            if (at - from > to - 1 - at) from++;
+            else to--;
         }
-        b.append("<details><summary>The log around it</summary>\n\n").append(fenced("text", log.toString()))
-                .append("\n</details>\n\n");
-        b.append(fenced(BLOCK, machine(p, f, scrubber).toPrettyString() + "\n")).append('\n');
-        b.append(marker(p.fingerprint())).append('\n');
-        return b.toString();
+    }
+
+    /** {@code text}, or its start and an ellipsis when it is longer than {@code max}. */
+    private static String shortened(String text, int max) {
+        return text.length() <= max ? text : LogLine.cut(text, max - 1) + "…";
     }
 
     /** A comment saying {@code p} came back: {@code ×3 on v1.3, Waydroid, 2026-11-03}, its fields hidden after. */

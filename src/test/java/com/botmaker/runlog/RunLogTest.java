@@ -13,17 +13,30 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** A run's log: its facts first, one JSON object per line, five runs kept, a cap, a torn last line skipped. */
 class RunLogTest {
@@ -137,8 +150,50 @@ class RunLogTest {
     }
 
     @Test
+    void aLineHoldingHalfACharacterCostsNoOtherLine() throws IOException {
+        Path file;
+        try (RunLog log = RunLog.start(root, facts(), CLOCK)) {
+            file = log.file();
+            log.write(line(Level.INFO, "cut 🎮".substring(0, 5)));
+            log.write(line(Level.INFO, "second é"));
+            log.write(line(Level.INFO, "third 🎮"));
+        }
+        assertEquals(List.of("cut ?", "second é", "third 🎮"),
+                read(file).lines().stream().map(LogLine::text).toList());
+    }
+
+    @Test
+    void aValueIsCutBetweenCharacters() {
+        String before = "x".repeat(LogLine.MAX_VALUE - 1);
+        assertEquals(before, LogLine.kept(Map.of("name", before + "🎮")).get("name"));
+        assertEquals(before + "y", LogLine.kept(Map.of("name", before + "yz")).get("name"));
+    }
+
+    /** Sets every time under {@code folder} to {@code before} the clock's now, as an ended run's are. */
+    private static Path age(Path folder, Duration before) throws IOException {
+        FileTime then = FileTime.from(CLOCK.instant().minus(before));
+        try (Stream<Path> all = Files.walk(folder)) {
+            for (Path p : all.toList()) Files.setLastModifiedTime(p, then);
+        }
+        return folder;
+    }
+
+    /** A folder named as an older run's, holding {@code file}, last changed {@code before} the clock's now. */
+    private Path oldRun(int second, String file, Duration before) throws IOException {
+        Path folder = Files.createDirectories(root.resolve("20261101-1000%02d".formatted(second)));
+        Files.writeString(folder.resolve(file), "[]");
+        return age(folder, before);
+    }
+
+    private static final Duration LONG_AGO = Duration.ofHours(2);
+
+    @Test
     void fiveRunsAreKept() throws IOException {
-        for (int i = 0; i < 7; i++) RunLog.start(root, facts(), CLOCK).close();
+        for (int i = 0; i < 7; i++) {
+            try (RunLog log = RunLog.start(root, facts(), CLOCK)) {
+                age(log.folder(), LONG_AGO);
+            }
+        }
         try (Stream<Path> dirs = Files.list(root)) {
             assertEquals(RunLog.KEEP_RUNS, dirs.count());
         }
@@ -149,10 +204,75 @@ class RunLogTest {
         for (int i = 0; i < RunLog.KEEP_RUNS; i++) {
             Path folder = RunLog.newFolder(root, CLOCK);
             Files.createDirectories(folder.resolve("frames").resolve("deep"));
+            age(folder, LONG_AGO);
         }
         RunLog.start(root, facts(), CLOCK).close();
         try (Stream<Path> dirs = Files.list(root)) {
             assertEquals(RunLog.KEEP_RUNS, dirs.count());
+        }
+    }
+
+    @Test
+    void runsStartedAtOnceEachHaveTheirOwnFolder() throws Exception {
+        int runs = 20;
+        CyclicBarrier together = new CyclicBarrier(runs);
+        List<Future<Path>> started = new ArrayList<>();
+        try (ExecutorService threads = Executors.newFixedThreadPool(runs)) {
+            for (int i = 0; i < runs; i++) {
+                started.add(threads.submit(() -> {
+                    together.await();
+                    return RunLog.newFolder(root, CLOCK);
+                }));
+            }
+        }
+        Set<Path> folders = new HashSet<>();
+        for (Future<Path> each : started) folders.add(each.get());
+        assertEquals(runs, folders.size());
+        for (Path folder : folders) assertTrue(Files.isDirectory(folder), folder + " was pruned");
+    }
+
+    @Test
+    void aRunThatWroteInTheLastHourIsKept() throws IOException {
+        Path running = oldRun(0, RunLog.FILE, LONG_AGO);
+        Files.setLastModifiedTime(running.resolve(RunLog.FILE),
+                FileTime.from(CLOCK.instant().minus(Duration.ofMinutes(59))));
+        Path ended = oldRun(1, RunLog.FILE, Duration.ofMinutes(61));
+        for (int i = 2; i < 2 + RunLog.KEEP_RUNS; i++) oldRun(i, RunLog.FILE, LONG_AGO);
+
+        RunLog.newFolder(root, CLOCK);
+
+        assertTrue(Files.exists(running));
+        assertTrue(Files.notExists(ended));
+    }
+
+    @Test
+    void aRunWhoseReportsAreNotSentIsKeptUpToTwenty() throws IOException {
+        List<Path> unsent = new ArrayList<>();
+        for (int i = 0; i < 22; i++) unsent.add(oldRun(i, RunLog.UNSENT_REPORTS, LONG_AGO));
+        Path sent = oldRun(22, RunLog.FILE, LONG_AGO);
+        for (int i = 23; i < 23 + RunLog.KEEP_RUNS - 1; i++) oldRun(i, RunLog.FILE, LONG_AGO);
+
+        RunLog.newFolder(root, CLOCK);
+
+        assertTrue(Files.notExists(sent));
+        assertEquals(unsent.subList(2, 22), unsent.stream().filter(Files::exists).toList(), "the oldest go first");
+    }
+
+    @Test
+    void aFolderThatCannotBeDeletedStopsNeitherTheRunNorThePruning() throws IOException {
+        assumeTrue(Files.getFileStore(root).supportsFileAttributeView("posix"));
+        Path stuck = oldRun(1, RunLog.FILE, LONG_AGO);
+        Path older = oldRun(0, RunLog.FILE, LONG_AGO);
+        for (int i = 2; i < 2 + RunLog.KEEP_RUNS; i++) oldRun(i, RunLog.FILE, LONG_AGO);
+        Set<PosixFilePermission> all = Files.getPosixFilePermissions(stuck);
+        Files.setPosixFilePermissions(stuck, PosixFilePermissions.fromString("r-xr-xr-x"));
+        try {
+            assumeFalse(Files.isWritable(stuck), "root deletes it anyway");
+            assertTrue(Files.isDirectory(RunLog.newFolder(root, CLOCK)));
+            assertTrue(Files.exists(stuck));
+            assertTrue(Files.notExists(older));
+        } finally {
+            Files.setPosixFilePermissions(stuck, all);
         }
     }
 

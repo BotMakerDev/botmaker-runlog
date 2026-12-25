@@ -14,6 +14,7 @@ import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -147,6 +148,68 @@ class IssueTextTest {
         Occurrence o = read.report().occurrences().getFirst();
         assertEquals(LogLine.MAX_VALUES, o.values().keySet().stream().filter(k -> k.startsWith("plugin.")).count());
         assertEquals(LogLine.MAX_VALUE, o.value("plugin.k0").length());
+    }
+
+    private static final String FINGERPRINT = "com.example.Collect:57|com.botmaker.sdk.api.screens.Screens.goTo|error";
+
+    /** An error whose text is {@code why}, with {@code before} and {@code after} other lines saying {@code other}. */
+    private static Problem traced(String why, int before, int after, String other) {
+        List<LogLine> lines = new ArrayList<>();
+        for (int i = -before; i <= after; i++) {
+            lines.add(new LogLine(1762164932000L + i, i == 0 ? Level.ERROR : Level.DEBUG, "Screens",
+                    i == 0 ? why : "line" + i + ": " + other, 1, null, "com.botmaker.sdk.api.screens.Screens", "goTo",
+                    "com.example.Collect", 57));
+        }
+        return new Problem(FINGERPRINT, Level.ERROR, "com.example.Collect", 57,
+                "com.botmaker.sdk.api.screens.Screens", "goTo", "Home", why, 1, 1762164932000L, 1762164932000L,
+                lines, 0);
+    }
+
+    private static void assertSendable(String body) {
+        assertTrue(body.length() <= IssueText.MAX_BODY, body.length() + " characters");
+        RunLogs.ReadableIssue read = assertInstanceOf(RunLogs.ReadableIssue.class,
+                RunLogs.readIssue(body, OPENED, List.of()));
+        assertEquals(FINGERPRINT, read.fingerprint());
+        assertTrue(body.endsWith(IssueText.marker(FINGERPRINT) + "\n"));
+    }
+
+    @Test
+    void aLongTraceIsCutToWhatAnIssueHolds() {
+        String trace = "StackOverflowError: deep\n" + "\tat com.example.Collect.run(Collect.java:57)\n".repeat(5_000);
+        assertTrue(trace.length() > 200_000);
+        String body = IssueText.body(traced(trace, 20, 20, "y".repeat(5_000)), FACTS, SCRUB);
+
+        assertSendable(body);
+        assertTrue(body.contains("> StackOverflowError: deep\n> \tat com.example.Collect.run"), body);
+        assertTrue(body.contains("error [Screens] StackOverflowError: deep\n"), "the problem's own line");
+        assertTrue(body.contains("line-1: ") && body.contains("line1: "), "the lines nearest it");
+        assertTrue(!body.contains("line-20: ") && !body.contains("line20: "), "the farthest are left out");
+        assertTrue(body.contains("```text\n…\n"), "and it says so");
+    }
+
+    @Test
+    void aLineAndTheWhyAreEachCutBetweenCharacters() {
+        String why = "🎮".repeat(5_000);
+        String body = IssueText.body(traced(why, 1, 1, "short"), FACTS, SCRUB);
+
+        assertSendable(body);
+        assertTrue(body.contains("> " + "🎮".repeat((IssueText.MAX_WHY - 2) / 2) + "…\n"), body);
+        assertTrue(body.contains("] " + "🎮".repeat((IssueText.MAX_LINE - 2) / 2) + "…\n"), body);
+        assertTrue(body.contains("line-1: short\n") && body.contains("line1: short\n"), body);
+    }
+
+    @Test
+    void aLineOfBackticksStillFits() {
+        assertSendable(IssueText.body(traced("`".repeat(200_000), 20, 20, "`".repeat(5_000)), FACTS, SCRUB));
+    }
+
+    @Test
+    void aTextIsScrubbedBeforeItIsCut() {
+        for (int max : List.of(IssueText.MAX_WHY, IssueText.MAX_LINE)) {
+            // Cut first, "/home/b" would be left, which no scrubber knows.
+            String why = "x".repeat(max - 8) + "/home/ben/game";
+            assertTrue(!IssueText.body(traced(why, 0, 0, ""), FACTS, SCRUB).contains("/home"), "cut at " + max);
+        }
     }
 
     @Test
