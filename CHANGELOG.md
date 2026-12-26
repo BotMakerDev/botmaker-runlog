@@ -9,6 +9,7 @@ Sections are `## [x.y.z] — YYYY-MM-DD`, newest first.
 
 ### Changed
 
+- Jackson is 2.22.4, the version Studio uses.
 - **An issue's body fits what GitHub takes.** The reason is cut at 4,000 characters, each log line at 2,000, and the
   lines farthest from the problem are left out until the whole is within 60,000. A long stack trace made a report that
   was refused each time, and it held up the ones after it.
